@@ -311,9 +311,11 @@ def export(conn, path):
 
 def application(env, respond):
     path = env.get("PATH_INFO","/") or "/"
-    mount = env.get("SCRIPT_NAME", "").rstrip("/")
+    mounted = bool(env.get("SCRIPT_NAME", "").rstrip("/"))
     def render(*args):
-        return shell(*args, base=mount + "/")
+        # Relative URLs retain the public proxy prefix, including on nested pages.
+        base = "../" * (path.count("/") - 1) or "./"
+        return shell(*args, base=base)
     headers = [("X-Frame-Options","DENY"),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("Referrer-Policy","no-referrer")]
     def send(status, body=b"", mime="text/html; charset=utf-8"):
         respond(status, headers+[("Content-Type",mime)])
@@ -371,7 +373,7 @@ def application(env, respond):
                     target += '#submission-state'
                 if f["action"] in ("review","missing","absent"):
                     target = "/teacher/review"
-                headers.append(('Location',mount + target))
+                headers.append(('Location', "." + target if mounted else target))
                 return send("303 See Other")
             if env["REQUEST_METHOD"] != "GET":
                 return send("405 Method Not Allowed")
