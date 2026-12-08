@@ -124,7 +124,7 @@ def form(action, fields, label, csrf="", extras=None):
     return f'<form method="post" action="./">{inputs}{fields}<button>{E(label)}</button></form>'
 
 
-def shell(body, csrf="", pid="", path="/", base="/"):
+def shell(body, csrf="", pid="", path="/", base="/", bridge=""):
     logout = form("logout","","Шығу",csrf) if csrf else ""
     brand = '<a class="brand" href="./"><b>⌁</b> CodeLab</a>'
     frame = campus.navigation(path,logout,pid) + '<main>' if pid else f'<main><header>{brand}{logout}</header>'
@@ -133,7 +133,58 @@ def shell(body, csrf="", pid="", path="/", base="/"):
     dictionary = languages.page_dictionary(frame+body+mobile)
     return (f'<!doctype html><html lang="kk"><meta charset="utf-8"><meta name="viewport" '
             f'content="width=device-width,initial-scale=1"><base href="{E(base)}"><title>AFG-CodeLab</title><style>{CSS}</style><link rel="stylesheet" href="./assets/campus.css">'
-            f'{frame}{switch}{body}{mobile}</main><script type="application/json" id="translations">{dictionary}</script><script src="./assets/language.js"></script></html>').encode()
+            f'{frame}{switch}{body}{mobile}</main><script type="application/json" id="translations">{dictionary}</script><script src="./assets/language.js"></script>{bridge}</html>').encode()
+
+
+# The hosting proxy can discard custom session cookies. Keep the opaque session
+# in the current tab and send it in POST bodies, never in a link or query string.
+CLOUD_SESSION = """<script data-mode="{mode}" data-ticket="{ticket}">
+(async function () {{
+    const key = 'codelab.session';
+    const script = document.currentScript;
+    const mode = script.dataset.mode;
+    if (mode === 'clear') sessionStorage.removeItem(key);
+    if (mode === 'login') {{
+        sessionStorage.setItem(key, script.dataset.ticket);
+        location.replace(new URL('./', document.baseURI));
+        return;
+    }}
+    const ticket = sessionStorage.getItem(key);
+    if (!ticket) return;
+    if (mode === 'resume') {{
+        const response = await fetch(location.pathname, {{
+            method: 'POST',
+            body: new URLSearchParams({{action:'resume', session:ticket}})
+        }});
+        if (response.ok) {{
+            const markup = await response.text();
+            document.open();
+            document.write(markup);
+            document.close();
+            if (location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+        }} else if (response.status === 401) {{
+            sessionStorage.removeItem(key);
+        }}
+        return;
+    }}
+    function hidden(form, name, value) {{
+        const input = document.createElement('input');
+        input.type = 'hidden'; input.name = name; input.value = value;
+        form.append(input);
+    }}
+    for (const form of document.forms)
+        if (form.method === 'post') hidden(form, 'session', ticket);
+    for (const link of document.querySelectorAll('a[download],a[href="./records"],a[href="./export"]')) {{
+        link.addEventListener('click', event => {{
+            event.preventDefault();
+            const form = document.createElement('form');
+            form.method = 'post'; form.action = link.href;
+            hidden(form, 'action', 'resume'); hidden(form, 'session', ticket);
+            document.body.append(form); form.submit(); form.remove();
+        }});
+    }}
+}})();
+</script>"""
 
 
 def feedback_text(value):
@@ -312,10 +363,11 @@ def export(conn, path):
 def application(env, respond):
     path = env.get("PATH_INFO","/") or "/"
     mounted = bool(env.get("SCRIPT_NAME", "").rstrip("/"))
-    def render(*args):
+    def render(*args, mode="attach", ticket=""):
         # Relative URLs retain the public proxy prefix, including on nested pages.
         base = "../" * (path.count("/") - 1) or "./"
-        return shell(*args, base=base)
+        bridge = CLOUD_SESSION.format(mode=mode, ticket=E(ticket)) if mounted else ""
+        return shell(*args, base=base, bridge=bridge)
     headers = [("X-Frame-Options","DENY"),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("Referrer-Policy","no-referrer")]
     def send(status, body=b"", mime="text/html; charset=utf-8"):
         respond(status, headers+[("Content-Type",mime)])
@@ -323,17 +375,24 @@ def application(env, respond):
     cookie = SimpleCookie()
     cookie.load(env.get("HTTP_COOKIE",""))
     sid = cookie["afg"].value if "afg" in cookie else ""
-    actor,csrf,expires = SESSIONS.get(sid,("","",0))
-    if expires < time.time():
-        actor = ""
-        SESSIONS.pop(sid,None)
     with closing(dbconnect()) as conn:
         try:
-            if env["REQUEST_METHOD"] == "POST" and path == "/":
+            posting = env["REQUEST_METHOD"] == "POST"
+            if posting:
                 size = int(env.get("CONTENT_LENGTH") or 0)
                 if not 0 < size <= 90000:
                     raise ValueError("Недопустимый размер формы.")
                 f = {k:v[0] for k,v in parse_qs(env["wsgi.input"].read(size).decode(), keep_blank_values=True, max_num_fields=12).items()}
+                if mounted and f.get("session"):
+                    sid = f["session"]
+            actor,csrf,expires = SESSIONS.get(sid,("","",0))
+            if expires < time.time():
+                actor = ""
+                SESSIONS.pop(sid,None)
+            resuming = mounted and posting and f.get("action") == "resume"
+            if resuming and not actor:
+                return send("401 Unauthorized", render(login_page(), mode="clear"))
+            if posting and not resuming and path == "/":
                 if f["action"] == "login":
                     username = f.get("username", "")
                     actor = authenticate(conn, username, f.get("password", ""))
@@ -343,12 +402,16 @@ def application(env, respond):
                     sid = secrets.token_urlsafe(32)
                     SESSIONS[sid] = (actor,secrets.token_urlsafe(20),time.time()+4*3600)
                     headers.append(("Set-Cookie",f"afg={sid}; Path=/; HttpOnly; SameSite=Strict"))
+                    if mounted:
+                        return send("200 OK", render("", mode="login", ticket=sid))
                 else:
                     if not actor or not secrets.compare_digest(f.get("csrf","").encode(),csrf.encode()):
                         raise ValueError("Қайта кіріңіз.")
                     if f["action"] == "logout":
                         SESSIONS.pop(sid,None)
                         headers.append(("Set-Cookie","afg=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"))
+                        if mounted:
+                            return send("200 OK", render(login_page(), mode="clear"))
                     elif f["action"] == "enroll" and actor == "ADMIN":
                         pid = f["pid"].strip().upper()
                         if f["arm"] not in ("static", "afg"):
@@ -375,7 +438,7 @@ def application(env, respond):
                     target = "/teacher/review"
                 headers.append(('Location', "." + target if mounted else target))
                 return send("303 See Other")
-            if env["REQUEST_METHOD"] != "GET":
+            if env["REQUEST_METHOD"] != "GET" and not resuming:
                 return send("405 Method Not Allowed")
             if path in ("/export","/records"):
                 if actor != "ADMIN":
@@ -394,7 +457,8 @@ def application(env, respond):
                 body = teacher_page(conn,csrf,path) if actor == "ADMIN" else campus.page(conn,actor,path,lambda: student_page(conn,actor,csrf))
                 if body is None:
                     return send("404 Not Found",render('<h1>Миссия әзірге қолжетімсіз</h1><a href="./course">Курс картасы</a>'))
-            return send("200 OK",render(body,csrf if actor else "",actor if actor != "ADMIN" else "",path))
+            return send("200 OK",render(body,csrf if actor else "",actor if actor != "ADMIN" else "",path,
+                                        mode="attach" if actor else "resume"))
         except (ValueError, KeyError, OverflowError) as exc:
             return send("400 Bad Request",render(f'<p>{E(exc)}</p><a href="./">Қайту / Вернуться</a>'))
 
