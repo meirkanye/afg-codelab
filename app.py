@@ -18,6 +18,7 @@ from wsgiref.simple_server import make_server, WSGIRequestHandler
 
 import languages
 import campus
+import tutor
 from content import MODULES, TASKS
 from engine import XP, decide
 
@@ -43,6 +44,10 @@ CREATE TABLE IF NOT EXISTS event (
  id INTEGER PRIMARY KEY, utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
  pid TEXT REFERENCES student(pid) ON DELETE CASCADE, task INTEGER,
  kind TEXT NOT NULL, value TEXT NOT NULL, version TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tutor_turn (
+ pid TEXT REFERENCES student(pid) ON DELETE CASCADE, task INTEGER, n INTEGER, level INTEGER NOT NULL,
+ utc TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), model TEXT NOT NULL,
+ question TEXT NOT NULL, answer TEXT NOT NULL, PRIMARY KEY(pid,task,n));
 """
 CSS = """*{box-sizing:border-box}body{margin:0;background:#f6f6f1;color:#173439;font:17px/1.55 system-ui,sans-serif}
 main{max-width:900px;margin:auto;padding:30px 24px 60px}header{border-bottom:2px solid #267265;padding:10px 0;display:flex;justify-content:space-between;align-items:center}
@@ -174,7 +179,7 @@ CLOUD_SESSION = """<script data-mode="{mode}" data-ticket="{ticket}">
     }}
     for (const form of document.forms)
         if (form.method === 'post') hidden(form, 'session', ticket);
-    for (const link of document.querySelectorAll('a[download],a[href="./records"],a[href="./export"]')) {{
+    for (const link of document.querySelectorAll('a[download],a[href="./records"],a[href="./export"],a[href="./tutor"]')) {{
         link.addEventListener('click', event => {{
             event.preventDefault();
             const form = document.createElement('form');
@@ -234,7 +239,7 @@ def student_page(conn, pid, csrf):
         body += f'<div class="hint-item" id="hint-{n}"><strong>Подсказка {n} / 3</strong><p>{E(hint)}</p></div>'
     if count < 3:
         body += f'<button form="solution" formnovalidate name="action" value="hint">Келесі кеңесті ашу · {count+1} / 3</button>'
-    body += '</section>'
+    body += '</section>' + tutor_panel(conn, pid, i, w["level"])
     hidden = ''.join(f'<input type="hidden" name="{k}" value="{E(v)}">' for k,v in dict(extras, csrf=csrf, number=count+1).items())
     body += '<section id="submission-state"><h2>Шешімді жіберу</h2>'
     if w["feedback"]:
@@ -249,13 +254,68 @@ def student_page(conn, pid, csrf):
     return body
 
 
+def tutor_turns(conn, pid, task):
+    return conn.execute("SELECT n,question,answer FROM tutor_turn WHERE pid=? AND task=? ORDER BY n", (pid, task)).fetchall()
+
+
+def tutor_panel(conn, pid, task, level):
+    """Shown only while the task is open: never during review or the independent probe."""
+    if not tutor.enabled():
+        return ''
+    turns = tutor_turns(conn, pid, task)
+    allowed = tutor.limit(level)
+    body = f'<section class="tutor-panel"><h2>ИИ-тьютор</h2><p>Тьютор шешімді жазбайды. Деңгейің өскен сайын ол азырақ көмектеседі. Бұл тапсырмадағы сұрақ саны: {allowed}</p>'
+    for t in turns:
+        body += (f'<div class="hint-item" id="tutor-{t["n"]}"><strong>Сұрақ {t["n"]} / {allowed}</strong>'
+                 f'<p data-verbatim>{E(t["question"])}</p><p data-verbatim>{E(t["answer"])}</p></div>')
+    if len(turns) < allowed:
+        body += (f'<label>Тьюторға сұрағың<textarea form="solution" maxlength="{tutor.QUESTION_LIMIT}" rows="2" name="question"></textarea></label>'
+                 f'<button form="solution" formnovalidate name="action" value="tutor">Тьютордан сұрау · {len(turns)+1} / {allowed}</button>')
+    else:
+        body += '<p>Бұл тапсырмадағы сұрақтар таусылды. Кеңестерді қайта оқып, өзің байқап көр.</p>'
+    return body + '</section>'
+
+
+def ask_tutor(conn, pid, f):
+    if not tutor.enabled():
+        raise ValueError("Действие недоступно.")
+    question = f.get("question", "").strip()
+    if not question or len(question) > tutor.QUESTION_LIMIT:
+        raise ValueError("Тьюторға сұрағыңды жаз (600 таңбаға дейін).")
+    i = int(f["task"])
+    def snapshot():
+        s = conn.execute("SELECT current FROM student WHERE pid=?", (pid,)).fetchone()
+        w = conn.execute("SELECT * FROM work WHERE pid=? AND task=?", (pid, i)).fetchone()
+        if not s or s["current"] != i or not w or w["state"] != "open" or int(f["tries"]) != w["tries"]:
+            raise ValueError("Состояние изменилось. Обновите страницу.")
+        return w, tutor_turns(conn, pid, i)
+    w, turns = snapshot()
+    if len(turns) >= tutor.limit(w["level"]):
+        raise ValueError("Бетті жаңарт / обновите страницу.")
+    code, reflection = f.get("code", w["code"])[:6000], f.get("reflection", w["reflection"])[:500]
+    # The network call runs outside the write lock so other learners are not blocked.
+    answer = tutor.ask(TASKS[i-1], w["level"], code, reflection,
+                       [(t["question"], t["answer"]) for t in turns], question)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        w, again = snapshot()
+        if len(again) != len(turns):
+            raise ValueError("Бетті жаңарт / обновите страницу.")
+        n = len(turns) + 1
+        conn.execute("INSERT INTO tutor_turn(pid,task,n,level,model,question,answer) VALUES(?,?,?,?,?,?,?)",
+                     (pid, i, n, w["level"], tutor.MODEL, question, answer))
+        conn.execute("UPDATE work SET code=?,reflection=? WHERE pid=? AND task=?", (code, reflection, pid, i))
+        event(conn, pid, i, "tutor", n)
+    return n
+
+
 def teacher_page(conn, csrf, path):
     if path not in ("/","/teacher/review","/teacher/export"):
         return None
     waiting = conn.execute("SELECT count(*) FROM work WHERE state='waiting'").fetchone()[0]
     body = f'<h1>Кабинет преподавателя</h1><div class="teachnav"><a href="./">Учебная группа</a><a href="./teacher/review">Проверка работ ({waiting})</a><a href="./teacher/export">Выгрузки</a></div>'
     if path == "/teacher/export":
-        return body + '<section><h2>Данные исследования</h2><p>В выборку входят участники с действующим согласием.</p><a class="cta" href="./export">События · CSV</a> <a class="cta" href="./records">Результаты задач · CSV</a></section>'
+        return body + '<section><h2>Данные исследования</h2><p>В выборку входят участники с действующим согласием.</p><a class="cta" href="./export">События · CSV</a> <a class="cta" href="./records">Результаты задач · CSV</a> <a class="cta" href="./tutor">Диалоги с ИИ-тьютором · CSV</a></section>'
     rows = conn.execute("SELECT s.pid,s.arm,s.current,s.level,sum(w.xp) xp,sum(w.hints) hints FROM student s JOIN work w USING(pid) GROUP BY s.pid ORDER BY s.pid").fetchall()
     roster = '<div class="scroll"><table><tr><th>Код</th><th>Режим</th><th>Задание</th><th>Уровень</th><th>XP</th><th>Подсказки</th></tr>'
     for row in rows:
@@ -276,6 +336,10 @@ def teacher_page(conn, csrf, path):
         extras = {"pid":w["pid"],"task":w["task"],"tries":w["tries"]}
         body += f'<section><h3>{E(w["pid"])} · {E(t.title)}</h3><p>{E(t.prompt)}</p><pre>{E(w["code"])}</pre><p><span data-verbatim>{E(w["reflection"])}</span></p><p>На учебном компьютере проверьте все пары и требование к конструкции.</p><pre>'
         body += E("\n".join(f"solve({x!r}) → {y!r}" for x,y in t.cases)) + '</pre>'
+        turns = tutor_turns(conn, w["pid"], w["task"])
+        if turns:
+            body += f'<details><summary>Диалог с ИИ-тьютором ({len(turns)})</summary>' + "".join(
+                f'<p><b>{x["n"]}.</b> <span data-verbatim>{E(x["question"])}</span></p><p data-verbatim>{E(x["answer"])}</p>' for x in turns) + '</details>'
         fields = '<label>Краткая обратная связь<input name="feedback" maxlength="240" required></label><label>Решение <select name="verdict"><option value="retry">Вернуть на доработку</option><option value="accepted">Все тесты пройдены</option><option value="assisted">Завершить после разбора, 0 XP</option></select></label>'
         body += form("review",fields,"Сохранить",csrf,extras) + '</section>'
     for w in conn.execute("SELECT pid,task,tries FROM work WHERE state IN ('accepted','assisted')"):
@@ -346,11 +410,16 @@ def mutate(conn, actor, f):
 
 
 def export(conn, path):
-    if path == "/export":
+    if path == "/tutor":
+        query = """SELECT t.pid,s.arm,t.task,t.n,t.level,t.utc,t.model,t.question,t.answer
+                   FROM tutor_turn t JOIN student s USING(pid) WHERE s.research=1 ORDER BY t.pid,t.task,t.n"""
+    elif path == "/export":
         query = "SELECT e.id,e.utc,e.pid,s.arm,e.task,e.kind,e.value,e.version FROM event e JOIN student s USING(pid) WHERE s.research=1 ORDER BY e.id"
     else:
         query = """SELECT s.pid,s.arm,w.task,w.level,w.hints,w.tries,w.state,w.score,w.mastery,
-                   w.next_level,w.reason,w.xp FROM student s JOIN work w USING(pid)
+                   w.next_level,w.reason,w.xp,
+                   (SELECT count(*) FROM tutor_turn t WHERE t.pid=w.pid AND t.task=w.task) AS tutor
+                   FROM student s JOIN work w USING(pid)
                    WHERE s.research=1 ORDER BY s.pid,w.task"""
     data = conn.execute(query)
     out = io.StringIO()
@@ -425,11 +494,15 @@ def application(env, respond):
                                    f'<p>Логин <code>{E(pid)}</code></p><p>Пароль <code>{E(password)}</code></p>'
                                    '<a href="./">Учебная группа</a></section>')
                         return send("201 Created", render(details, csrf))
+                    elif f["action"] == "tutor" and actor != "ADMIN":
+                        f["number"] = ask_tutor(conn,actor,f)
                     else:
                         with conn:
                             conn.execute("BEGIN IMMEDIATE")
                             mutate(conn,actor,f)
-                target = '/lesson' if f['action'] in ('hint','submit','probe') else '/'
+                target = '/lesson' if f['action'] in ('hint','submit','probe','tutor') else '/'
+                if f["action"] == "tutor":
+                    target += f'#tutor-{f["number"]}'
                 if f["action"] == "hint":
                     target += f'#hint-{int(f["number"])}'
                 if f["action"] == "submit":
@@ -440,7 +513,7 @@ def application(env, respond):
                 return send("303 See Other")
             if env["REQUEST_METHOD"] != "GET" and not resuming:
                 return send("405 Method Not Allowed")
-            if path in ("/export","/records"):
+            if path in ("/export","/records","/tutor"):
                 if actor != "ADMIN":
                     return send("403 Forbidden")
                 headers.append(("Content-Disposition",f'attachment; filename="{path[1:]}.csv"'))

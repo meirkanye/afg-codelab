@@ -45,7 +45,7 @@
       validate();
     }, true);
     solution.addEventListener('submit', event => {
-      if (event.submitter && event.submitter.value === 'hint') return;
+      if (event.submitter && ['hint','tutor'].includes(event.submitter.value)) return;
       if (!validate()) event.preventDefault();
     });
     for (const field of fields) field.addEventListener('input', () => {
