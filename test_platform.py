@@ -187,13 +187,13 @@ class ClassroomTests(unittest.TestCase):
             return next(replies)
         self.addCleanup(setattr, tutor, "call_model", tutor.call_model)
         tutor.call_model = fake
-        prior = app.os.environ.get("ANTHROPIC_API_KEY")
-        app.os.environ["ANTHROPIC_API_KEY"] = "test"
-        self.addCleanup(lambda: app.os.environ.pop("ANTHROPIC_API_KEY") if prior is None else app.os.environ.update(ANTHROPIC_API_KEY=prior))
+        prior = app.os.environ.get("GEMINI_API_KEY")
+        app.os.environ["GEMINI_API_KEY"] = "test"
+        self.addCleanup(lambda: app.os.environ.pop("GEMINI_API_KEY") if prior is None else app.os.environ.update(GEMINI_API_KEY=prior))
         return calls
 
     def test_tutor_hidden_without_key(self):
-        app.os.environ.pop("ANTHROPIC_API_KEY", None)
+        app.os.environ.pop("GEMINI_API_KEY", None)
         client = self.student("T000", "afg")
         self.assertNotIn("ИИ-тьютор", client.get("/lesson")[1])
         self.assertEqual(client.post("tutor", task=1, tries=0, question="?")[0], 400)

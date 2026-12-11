@@ -5,11 +5,17 @@ the faulty line, level 4 (least support) only asks one leading question. It is
 available only while the task is open, never during the independent probe, so the
 mastery index Mi stays a measure of unaided work.
 
-Set ANTHROPIC_API_KEY to turn it on. AFG_TUTOR_MODEL overrides the model.
+Runs on the free tier of the Google Gemini API. Set GEMINI_API_KEY to turn it on
+(on Streamlit Cloud: GEMINI_API_KEY = "..." in the app's Secrets, TOML format).
+AFG_TUTOR_MODEL overrides the model.
 """
+import json
 import os
+import urllib.error
+import urllib.request
 
-MODEL = os.environ.get("AFG_TUTOR_MODEL", "claude-opus-5-5")
+MODEL = os.environ.get("AFG_TUTOR_MODEL", "gemini-3.8-flash")
+API_ROOT = os.environ.get("AFG_TUTOR_API", "https://generativelanguage.googleapis.com/v1beta")
 QUESTION_LIMIT = 600
 
 # level -> (questions per task, what the tutor may do). Mirrors 90/60/30/10 % support.
@@ -38,7 +44,7 @@ Rules that always apply:
 
 
 def enabled():
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    return bool(os.environ.get("GEMINI_API_KEY"))
 
 
 def limit(level):
@@ -54,24 +60,28 @@ def brief(task, level, code, reflection):
 
 
 def call_model(system, messages):
-    """One Messages API call. Kept separate so tests can replace it."""
-    import anthropic
-    client = anthropic.Anthropic(timeout=60.0)
+    """One Gemini generateContent call over HTTPS. Kept separate so tests can replace it.
+    Returns the reply text, or None when the service is unavailable or blocks the reply."""
+    contents = [{"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
+                for m in messages]
+    body = json.dumps({
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": 2048},
+    }).encode()
+    request = urllib.request.Request(
+        f"{API_ROOT}/models/{MODEL}:generateContent", data=body, method="POST",
+        headers={"Content-Type": "application/json", "x-goog-api-key": os.environ["GEMINI_API_KEY"]})
     try:
-        response = client.beta.messages.create(
-            model=MODEL,
-            max_tokens=2000,
-            system=system,
-            messages=messages,
-            output_config={"effort": "low"},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        )
-    except anthropic.APIError:  # network, auth, rate limit: the lesson must keep working
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data = json.load(response)
+    except (urllib.error.URLError, TimeoutError, ValueError):  # network, quota (429), bad key
         return None
-    if response.stop_reason == "refusal":
+    candidates = data.get("candidates") or []
+    if not candidates:
         return None
-    return "".join(b.text for b in response.content if b.type == "text").strip() or None
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip() or None
 
 
 def ask(task, level, code, reflection, history, question):
